@@ -1,0 +1,86 @@
+name: Build SideStore with Apple ID login fixes
+
+# Builds SideStore.ipa from this public fork with patches/sidesign-auth-fix.patch applied
+# to the pinned Dependencies/SideSign submodule (752d1ef) at build time:
+#   - HTTP 503  : X-MMe-Client-Info " "<Mac OS X;" (SideStore/SideStore#1745)
+#   - -20970    : Xcode client identity headers + "capp" in GrandSlam auth requests (SideSign#17 / #14)
+#   - -29004    : fallback serial number "C02000000000" when anisette returns "0"/empty (SideSign#17 / #14)
+# Runs on GitHub-hosted macOS runners only and needs no repository secrets.
+
+on:
+  push:
+    branches: [fix-apple-login]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build SideStore.ipa (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Intel macOS 26 runner plus the Apple-silicon runner; whichever is free builds.
+        runner: [macos-26-intel, xcode-27]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out SideStore with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply SideSign login fixes
+        run: |
+          set -euo pipefail
+          if [ ! -f patches/sidesign-auth-fix.patch ]; then
+            echo "::error::patches/sidesign-auth-fix.patch is missing from this branch"
+            exit 1
+          fi
+          git -C Dependencies/SideSign rev-parse HEAD
+          git -C Dependencies/SideSign apply --verbose "$GITHUB_WORKSPACE/patches/sidesign-auth-fix.patch"
+          git -C Dependencies/SideSign diff --stat
+          grep -n 'X-Apple-Client-App-Name\|Mac OS X;' Dependencies/SideSign/Sources/DeveloperPortal/Authentication.swift
+
+      - name: Install build tools
+        run: brew install ldid xcbeautify
+
+      - name: Select newest installed Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          XC="$(find /Applications -maxdepth 1 -name 'Xcode*.app' ! -name 'Xcode.app' | sort -V | tail -1)"
+          if [ -z "$XC" ]; then XC=/Applications/Xcode.app; fi
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Build and package SideStore.ipa
+        run: |
+          set -o pipefail
+          python3 scripts/ci/workflow.py build
+
+      - name: Inspect IPA
+        run: |
+          ls -lh SideStore.ipa
+          shasum -a 256 SideStore.ipa
+          unzip -l SideStore.ipa | head -25
+          plutil -p SideStore.xcarchive/Products/Applications/SideStore.app/Info.plist \
+            | grep -E 'CFBundleIdentifier|CFBundleShortVersionString|CFBundleVersion' || true
+
+      - name: Upload SideStore.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-fixed-ipa-${{ matrix.runner }}
+          path: SideStore.ipa
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.runner }}
+          path: build/logs
+          if-no-files-found: ignore
