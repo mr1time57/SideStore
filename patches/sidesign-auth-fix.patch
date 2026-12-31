@@ -1,0 +1,357 @@
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index 8c64485..7eada5d 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -388,8 +388,8 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             localUserID: dictionary[Constants.Anisette.Headers.localUserID]!,
+             routingInfo: dictionary[Constants.Anisette.Headers.routingInfo]!,
+             deviceID: dictionary[Constants.Anisette.Headers.deviceID]!,
+-            serialNumber: dictionary[Constants.Anisette.Headers.serialNumber]!,
+-            clientInfo: dictionary[Constants.Anisette.Headers.clientInfo]!,
++            serialNumber: Constants.Anisette.resolvedSerialNumber(dictionary[Constants.Anisette.Headers.serialNumber]!),
++            clientInfo: Constants.Anisette.normalizedClientInfo(dictionary[Constants.Anisette.Headers.clientInfo]!),
+             userAgent: dictionary[Constants.Anisette.Headers.userAgent]!,
+             clientTime: dictionary[Constants.Anisette.Headers.clientTime]!,
+             locale: dictionary[Constants.Anisette.Headers.locale]!,
+@@ -433,14 +433,18 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             }
+         }
+ 
+-        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
++        let clientInfo = Constants.Anisette.normalizedClientInfo(headers?.clientInfo ?? Constants.Anisette.defaultClientInfo)
+         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)
+ 
++        var updatedHeaders = headers ?? AnisetteRequestHeaders()
++        updatedHeaders.clientInfo = clientInfo
++        updatedHeaders.serialNumber = Constants.Anisette.resolvedSerialNumber(headers?.serialNumber)
++
+         do {
+             let (rawHeaders, newBlob) = try await client.getAnisetteData(
+                 identifier: identifier,
+                 storage: .memory(existingBlob: existingAdiBlob),
+-                headers: headers
++                headers: updatedHeaders
+             )
+ 
+             let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
+diff --git a/Sources/Constants.swift b/Sources/Constants.swift
+index 53d3070..33da00d 100644
+--- a/Sources/Constants.swift
++++ b/Sources/Constants.swift
+@@ -12,10 +12,15 @@ import AnisetteKit
+ public enum Constants {
+     // https://gsa.apple.com/grandslam/GsService2
+     public enum GrandSlam {
+-        public static let service        = "iCloud"
+-        public static let headerVersion  = "1.0.1"
+-        public static let authApp        = "com.apple.gs.xcode.auth"
+-        public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
++        public static let service              = "iCloud"
++        public static let headerVersion        = "1.0.1"
++        public static let authApp              = "com.apple.gs.xcode.auth"
++        // GrandSlam requests identify as Xcode to avoid -20970.
++        public static let clientAppName        = "Xcode"
++        public static let clientBundleID       = "com.apple.dt.Xcode"
++        // Fallback serial when anisette returns "0"/empty, to avoid -29004.
++        public static let fallbackSerialNumber = "C02000000000"
++        public static let userAgent            = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
+     }
+ 
+     // https://idmsa.apple.com/appleauth/auth/devices
+@@ -126,8 +131,21 @@ public enum Constants {
+     }
+ 
+     public enum Anisette {
++        // Apple's GSA edge answers HTTP 503 when X-MMe-Client-Info contains "<macOS;" (SideStore#1745),
++        // so the default and any server/custom value are normalized to "<Mac OS X;".
+         public static let defaultClientInfo     = AnisetteConstants.defaultClientInfo
++            .replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
+         public static let defaultUserAgent      = AnisetteConstants.defaultUserAgent
++        public static let defaultSerialNumber   = Constants.GrandSlam.fallbackSerialNumber
++
++        public static func normalizedClientInfo(_ clientInfo: String) -> String {
++            clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
++        }
++
++        public static func resolvedSerialNumber(_ serialNumber: String?) -> String {
++            let trimmed = serialNumber?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
++            return (trimmed.isEmpty || trimmed == "0") ? Constants.GrandSlam.fallbackSerialNumber : trimmed
++        }
+ 
+         public enum URLs {
+             public static let grandSlamLookup   = AnisetteConstants.URLs.grandSlamLookup
+diff --git a/Sources/DeveloperPortal/AuthDevices.swift b/Sources/DeveloperPortal/AuthDevices.swift
+index ee092ad..51841c2 100644
+--- a/Sources/DeveloperPortal/AuthDevices.swift
++++ b/Sources/DeveloperPortal/AuthDevices.swift
+@@ -75,7 +75,7 @@ public extension DeveloperPortal {
+             "o": "listDevices",
+             "u": session.dsid
+         ]
+-        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData)
++        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData, xcodeVersion: session.xcodeVersion)
+         if let devicesList = responseDict["devices"] as? [[String: Any]] {
+             return devicesList.compactMap { dict in
+                 guard let id = (dict["id"] as? String) ?? (dict["deviceId"] as? String) else { return nil }
+@@ -139,7 +139,7 @@ public extension DeveloperPortal {
+             "deviceId": id,
+             "u": session.dsid
+         ]
+-        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData)
++        let responseDict = try await sendAuthenticationRequest(parameters: parameters, anisetteData: session.anisetteData, xcodeVersion: session.xcodeVersion)
+         let success = (responseDict["status"] as? Int == 0) || (responseDict["ec"] as? Int == 0) || responseDict["Status"] != nil
+         debugLog("[SideSign] removeAuthDevice GSA result: \(success)")
+         return success
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 0b8e0f2..efec8e7 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -27,12 +27,14 @@ public extension DeveloperPortal {
+         debugLog("[SideSign] Starting authenticate...")
+         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
+ 
++        let serialNumber = Constants.Anisette.resolvedSerialNumber(anisetteData.serialNumber)
+         let clientDictionary: [String: any Sendable] = [
+             "bootstrap": true,
+             "icscrec": true,
+             "pbe": false,
+             "prkgen": true,
+             "svct": customHeaders.grandSlam.service,
++            "capp": customHeaders.grandSlam.clientAppName,
+             "loc": anisetteData.locale,
+             "X-Apple-Locale": anisetteData.locale,
+             "X-Apple-I-MD": anisetteData.oneTimePassword,
+@@ -40,7 +42,7 @@ public extension DeveloperPortal {
+             "X-Mme-Device-Id": anisetteData.deviceID,
+             "X-Apple-I-MD-LU": anisetteData.localUserID,
+             "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
++            "X-Apple-I-SRL-NO": serialNumber,
+             "X-Apple-I-Client-Time": anisetteData.clientTime,
+             "X-Apple-I-TimeZone": anisetteData.timeZone
+         ]
+@@ -64,7 +66,7 @@ public extension DeveloperPortal {
+         ]
+ 
+         debugLog("[SideSign] Sending authentication 'init' request...")
+-        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
++        let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+ 
+         guard let c = initResponse["c"] as? String,
+               let salt = initResponse["s"] as? Data,
+@@ -127,7 +129,7 @@ public extension DeveloperPortal {
+             "u": sanitizedAppleID
+         ]
+ 
+-        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
++        let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+         debugLog("[SideSign] SRP complete step finished.")
+ 
+         guard let encryptedData = completeResponseDictionary["spd"] as? Data else {
+@@ -287,7 +289,7 @@ public extension DeveloperPortal {
+             "u": dsid
+         ]
+ 
+-        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
++        let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+         let session = Session(
+             dsid: dsid,
+             authToken: fetchedToken.token,
+@@ -302,7 +304,15 @@ public extension DeveloperPortal {
+         return AuthSession(account: account, session: session)
+     }
+ 
+-    func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData) async throws -> [String: any Sendable] {
++    private func resolvedSerialNumber(from anisetteData: AnisetteData) -> String {
++        Constants.Anisette.resolvedSerialNumber(anisetteData.serialNumber)
++    }
++
++    private func resolvedClientInfo(from anisetteData: AnisetteData) -> String {
++        Constants.Anisette.normalizedClientInfo(anisetteData.clientInfo)
++    }
++
++    func sendAuthenticationRequest(parameters requestParameters: [String: any Sendable], anisetteData: AnisetteData, xcodeVersion: String? = nil) async throws -> [String: any Sendable] {
+         let requestURL = Constants.URLs.grandSlamAuth
+         let h = customHeaders
+ 
+@@ -317,13 +327,26 @@ public extension DeveloperPortal {
+         request.httpMethod = "POST"
+         request.httpBody = plistData
+ 
+-        let headers: [String: String] = [
++        var headers: [String: String] = [
+             "Content-Type": "text/x-xml-plist",
+-            "X-MMe-Client-Info": anisetteData.clientInfo,
++            "X-MMe-Client-Info": resolvedClientInfo(from: anisetteData),
+             "Accept": "*/*",
+             "User-Agent": h.grandSlam.userAgent,
++            "X-Apple-I-SRL-NO": resolvedSerialNumber(from: anisetteData),
+             "Connection": "close"
+         ]
++        if !h.grandSlam.clientAppName.isEmpty {
++            headers["X-Apple-Client-App-Name"] = h.grandSlam.clientAppName
++        }
++        if !h.grandSlam.clientBundleID.isEmpty {
++            headers["X-Apple-I-Client-Bundle-Id"] = h.grandSlam.clientBundleID
++        }
++        if !h.grandSlam.authApp.isEmpty {
++            headers["X-Apple-App-Info"] = h.grandSlam.authApp
++        }
++        if let xcodeVersion = xcodeVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !xcodeVersion.isEmpty {
++            headers["X-Xcode-Version"] = xcodeVersion
++        }
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+ 
+         if let allHeaders = request.allHTTPHeaderFields {
+@@ -386,8 +409,8 @@ public extension DeveloperPortal {
+         let timeToLive: TimeInterval?
+     }
+ 
+-    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData) async throws -> FetchedAuthToken {
+-        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData)
++    private func fetchAuthToken(app: String, parameters: [String: any Sendable], sessionKey: Data, anisetteData: AnisetteData, xcodeVersion: String? = nil) async throws -> FetchedAuthToken {
++        let responseDictionary = try await sendAuthenticationRequest(parameters: parameters, anisetteData: anisetteData, xcodeVersion: xcodeVersion)
+ 
+         guard let encryptedToken = responseDictionary["et"] as? Data else {
+             let payload = prettyJSONString(from: responseDictionary)
+@@ -906,15 +929,17 @@ public extension DeveloperPortal {
+             "Content-Type": "application/x-plist",
+             "User-Agent": h.developerServices.userAgent,
+             "X-Apple-App-Info": h.grandSlam.authApp,
++            "X-Apple-Client-App-Name": h.grandSlam.clientAppName,
++            "X-Apple-I-Client-Bundle-Id": h.grandSlam.clientBundleID,
+             "X-Xcode-Version": context.xcodeVersion,
+             "X-Apple-Identity-Token": encodedIdentityToken,
+             "X-Apple-I-MD": a.oneTimePassword,
+             "X-Apple-I-MD-M": a.machineID,
+             "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
++            "X-MMe-Client-Info": Constants.Anisette.normalizedClientInfo(a.clientInfo),
+             "X-Apple-I-MD-LU": a.localUserID,
+             "X-Apple-I-MD-RINFO": a.routingInfo,
+-            "X-Apple-I-SRL-NO": a.serialNumber,
++            "X-Apple-I-SRL-NO": Constants.Anisette.resolvedSerialNumber(a.serialNumber),
+             "X-Apple-I-Client-Time": a.clientTime,
+             "X-Apple-Locale": a.locale,
+             "X-Apple-I-TimeZone": a.timeZone,
+diff --git a/Sources/DeveloperPortal/DeveloperPortalAPI.swift b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+index dfea7cc..e2e9061 100644
+--- a/Sources/DeveloperPortal/DeveloperPortalAPI.swift
++++ b/Sources/DeveloperPortal/DeveloperPortalAPI.swift
+@@ -327,7 +327,7 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+             "X-Apple-I-MD-LU": a.localUserID,
+             "X-Apple-I-MD-RINFO": a.routingInfo,
+             "X-Mme-Device-Id": a.deviceID,
+-            "X-MMe-Client-Info": a.clientInfo,
++            "X-MMe-Client-Info": Constants.Anisette.normalizedClientInfo(a.clientInfo),
+             "X-Apple-I-Client-Time": a.clientTime,
+             "X-Apple-Locale": a.locale,
+             "X-Apple-I-Locale": a.locale,
+@@ -438,7 +438,7 @@ public final class DeveloperPortal: DeveloperPortalAPI, Sendable {
+             headers["X-Apple-I-MD-LU"] = a.localUserID
+             headers["X-Apple-I-MD-RINFO"] = a.routingInfo
+             headers["X-Mme-Device-Id"] = a.deviceID
+-            headers["X-MMe-Client-Info"] = a.clientInfo
++            headers["X-MMe-Client-Info"] = Constants.Anisette.normalizedClientInfo(a.clientInfo)
+             headers["X-Apple-I-Client-Time"] = a.clientTime
+             headers["X-Apple-Locale"] = a.locale
+             headers["X-Apple-I-Locale"] = a.locale
+diff --git a/Sources/SideSignHeaders.swift b/Sources/SideSignHeaders.swift
+index e4ae152..52ac458 100644
+--- a/Sources/SideSignHeaders.swift
++++ b/Sources/SideSignHeaders.swift
+@@ -27,18 +27,43 @@ public struct SideSignHeaders: Codable, Sendable, Equatable {
+         public var service: String
+         public var headerVersion: String
+         public var authApp: String
++        public var clientAppName: String
++        public var clientBundleID: String
+         public var userAgent: String
+ 
+         public init(
+             service: String = Constants.GrandSlam.service,
+             headerVersion: String = Constants.GrandSlam.headerVersion,
+             authApp: String = Constants.GrandSlam.authApp,
+-            userAgent: String = Constants.GrandSlam.userAgent
++            userAgent: String = Constants.GrandSlam.userAgent,
++            clientAppName: String = Constants.GrandSlam.clientAppName,
++            clientBundleID: String = Constants.GrandSlam.clientBundleID
+         ) {
+             self.service = service
+             self.headerVersion = headerVersion
+             self.authApp = authApp
+             self.userAgent = userAgent
++            self.clientAppName = clientAppName
++            self.clientBundleID = clientBundleID
++        }
++
++        private enum CodingKeys: String, CodingKey {
++            case service
++            case headerVersion
++            case authApp
++            case clientAppName
++            case clientBundleID
++            case userAgent
++        }
++
++        public init(from decoder: Decoder) throws {
++            let container = try decoder.container(keyedBy: CodingKeys.self)
++            self.service = try container.decodeIfPresent(String.self, forKey: .service) ?? Constants.GrandSlam.service
++            self.headerVersion = try container.decodeIfPresent(String.self, forKey: .headerVersion) ?? Constants.GrandSlam.headerVersion
++            self.authApp = try container.decodeIfPresent(String.self, forKey: .authApp) ?? Constants.GrandSlam.authApp
++            self.clientAppName = try container.decodeIfPresent(String.self, forKey: .clientAppName) ?? Constants.GrandSlam.clientAppName
++            self.clientBundleID = try container.decodeIfPresent(String.self, forKey: .clientBundleID) ?? Constants.GrandSlam.clientBundleID
++            self.userAgent = try container.decodeIfPresent(String.self, forKey: .userAgent) ?? Constants.GrandSlam.userAgent
+         }
+     }
+ 
+diff --git a/Tests/SideSignTests/SideSignTests.swift b/Tests/SideSignTests/SideSignTests.swift
+index 81e54fe..c9b5ed5 100644
+--- a/Tests/SideSignTests/SideSignTests.swift
++++ b/Tests/SideSignTests/SideSignTests.swift
+@@ -6,6 +6,7 @@
+ //  Copyright © 2026 SideSign. All rights reserved.
+ //
+ 
++import Foundation
+ import Testing
+ @testable import SideSign
+ import CodeSignKit
+@@ -73,6 +74,37 @@ struct SideSignTests {
+         #expect(readData == testContent)
+     }
+ 
++    @Test
++    func grandSlamHeadersDefaultsAndLegacyDecoding() throws {
++        let defaults = SideSignHeaders.GrandSlam()
++        #expect(defaults.clientAppName == "Xcode")
++        #expect(defaults.clientBundleID == "com.apple.dt.Xcode")
++
++        let legacyJSON = """
++        {
++            "service": "iCloud",
++            "headerVersion": "1.0.1",
++            "authApp": "com.apple.gs.xcode.auth",
++            "userAgent": "AuthKit/1"
++        }
++        """.data(using: .utf8)!
++
++        let decoded = try JSONDecoder().decode(SideSignHeaders.GrandSlam.self, from: legacyJSON)
++        #expect(decoded.service == "iCloud")
++        #expect(decoded.clientAppName == Constants.GrandSlam.clientAppName)
++        #expect(decoded.clientBundleID == Constants.GrandSlam.clientBundleID)
++    }
++
++    @Test
++    func clientInfoAndSerialNumberFallbacks() throws {
++        #expect(!Constants.Anisette.defaultClientInfo.contains("<macOS;"))
++        #expect(Constants.Anisette.normalizedClientInfo("<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>") == "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>")
++        #expect(Constants.Anisette.resolvedSerialNumber("0") == "C02000000000")
++        #expect(Constants.Anisette.resolvedSerialNumber("") == "C02000000000")
++        #expect(Constants.Anisette.resolvedSerialNumber(nil) == "C02000000000")
++        #expect(Constants.Anisette.resolvedSerialNumber("F2LZ12345678") == "F2LZ12345678")
++    }
++
+     @Test
+     func archiveDeflateRoundtrip() throws {
+         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
